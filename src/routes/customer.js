@@ -180,15 +180,40 @@ exports.submitSelections = async (eventId, body, headers, sendResponse) => {
       PK: event.PK, 
       SK: event.SK 
     },
-    UpdateExpression: "SET folders = :folders, #st = :status",
+    UpdateExpression: "SET folders = :folders, #st = :status, selectedPhotoIds = :sel, photoComments = :com",
     ExpressionAttributeNames: { "#st": "status" },
     ExpressionAttributeValues: {
       ":folders": compressFolders(updatedFolders),
-      ":status": "awaiting_approval"
+      ":status": "awaiting_approval",
+      ":sel": selectedPhotoIds,
+      ":com": photoComments || {}
     }
   });
 
-  await docClient.send(updateCommand);
+  try {
+    await docClient.send(updateCommand);
+  } catch (err) {
+    if (err.name === 'ValidationException' || (err.message && err.message.includes('size'))) {
+      console.warn("Item size exceeded when saving folders. Saving selections and status directly without mutating folders in DynamoDB.");
+      const fallbackCommand = new UpdateCommand({
+        TableName: TABLE_NAME,
+        Key: { 
+          PK: event.PK, 
+          SK: event.SK 
+        },
+        UpdateExpression: "SET #st = :status, selectedPhotoIds = :sel, photoComments = :com",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: {
+          ":status": "awaiting_approval",
+          ":sel": selectedPhotoIds,
+          ":com": photoComments || {}
+        }
+      });
+      await docClient.send(fallbackCommand);
+    } else {
+      throw err;
+    }
+  }
 
   return sendResponse(200, { 
     message: "Selections successfully submitted!",

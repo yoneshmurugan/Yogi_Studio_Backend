@@ -18,17 +18,28 @@ exports.compressFolders = (foldersArray) => {
   if (jsonStr.length < 50000) {
     return foldersArray;
   }
-  return 'GZIP:' + zlib.gzipSync(jsonStr).toString('base64');
+  // Store as raw binary Buffer with max compression (level 9)
+  // This avoids base64 33% inflation and stays well below DynamoDB 400KB limit
+  return zlib.gzipSync(jsonStr, { level: 9 });
 };
 
 exports.decompressFolders = (foldersData) => {
+  if (Buffer.isBuffer(foldersData) || foldersData instanceof Uint8Array) {
+    try {
+      const decompressed = zlib.unzipSync(foldersData).toString('utf-8');
+      return JSON.parse(decompressed);
+    } catch(err) {
+      console.error("Error decompressing binary folders:", err);
+      return [];
+    }
+  }
   if (typeof foldersData === 'string' && foldersData.startsWith('GZIP:')) {
     try {
       const base64Data = foldersData.substring(5);
       const decompressed = zlib.unzipSync(Buffer.from(base64Data, 'base64')).toString('utf-8');
       return JSON.parse(decompressed);
     } catch(err) {
-      console.error("Error decompressing folders:", err);
+      console.error("Error decompressing base64 folders:", err);
       return [];
     }
   }
