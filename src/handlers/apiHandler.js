@@ -26,9 +26,12 @@ exports.handler = async (event) => {
 
   // Helper function scoped inside the handler so it can safely inject the origin
   const zlib = require('zlib');
+  const acceptEncoding = (headers?.['accept-encoding'] || headers?.['Accept-Encoding'] || '').toLowerCase();
+  const clientAcceptsGzip = acceptEncoding.includes('gzip');
   const sendResponse = (statusCode, responseBody) => {
     const jsonStr = JSON.stringify(responseBody);
-    if (jsonStr.length > 1024 * 1024) {
+    // Compress payloads > 1MB when the client supports gzip, or unconditionally above 4.5MB to stay under Lambda's 6MB limit
+    if (jsonStr.length > 1024 * 1024 && (clientAcceptsGzip || jsonStr.length > 4.5 * 1024 * 1024)) {
       return {
         statusCode,
         headers: {

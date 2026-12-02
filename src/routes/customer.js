@@ -33,8 +33,8 @@ exports.verifyCustomerOtp = async (body, sendResponse) => {
     return sendResponse(404, { error: "No events found for this phone number." });
   }
 
-  // Generate a secure session token valid for 24 hours
-  const token = jwt.sign({ phone }, JWT_SECRET, { expiresIn: "30d" });
+  // Generate a secure backend session token valid for 180 days (independent of Firebase OTP)
+  const token = jwt.sign({ phone: cleanPhone }, JWT_SECRET, { expiresIn: "180d" });
 
   return sendResponse(200, { 
     message: "Login successful", 
