@@ -1,7 +1,8 @@
 // src/routes/customer.js
-const { QueryCommand, UpdateCommand } = require("@aws-sdk/lib-dynamodb");
+const { QueryCommand, UpdateCommand, PutCommand } = require("@aws-sdk/lib-dynamodb");
 const { docClient, TABLE_NAME } = require("../utils/db");
 const { sanitizePhone, compressFolders, decompressFolders } = require("../utils/helpers");
+const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 
 // In production, this should be set securely in your AWS environment variables
@@ -173,6 +174,8 @@ exports.submitSelections = async (eventId, body, headers, sendResponse) => {
     }))
   }));
 
+  const nowIso = new Date().toISOString();
+
   // Save the updated array back to DynamoDB and change the status to 'awaiting_approval'
   const updateCommand = new UpdateCommand({
     TableName: TABLE_NAME,
@@ -180,13 +183,14 @@ exports.submitSelections = async (eventId, body, headers, sendResponse) => {
       PK: event.PK, 
       SK: event.SK 
     },
-    UpdateExpression: "SET folders = :folders, #st = :status, selectedPhotoIds = :sel, photoComments = :com",
+    UpdateExpression: "SET folders = :folders, #st = :status, selectedPhotoIds = :sel, photoComments = :com, updatedAt = :u",
     ExpressionAttributeNames: { "#st": "status" },
     ExpressionAttributeValues: {
       ":folders": compressFolders(updatedFolders),
       ":status": "awaiting_approval",
       ":sel": selectedPhotoIds,
-      ":com": photoComments || {}
+      ":com": photoComments || {},
+      ":u": nowIso
     }
   });
 
@@ -201,12 +205,13 @@ exports.submitSelections = async (eventId, body, headers, sendResponse) => {
           PK: event.PK, 
           SK: event.SK 
         },
-        UpdateExpression: "SET #st = :status, selectedPhotoIds = :sel, photoComments = :com",
+        UpdateExpression: "SET #st = :status, selectedPhotoIds = :sel, photoComments = :com, updatedAt = :u",
         ExpressionAttributeNames: { "#st": "status" },
         ExpressionAttributeValues: {
           ":status": "awaiting_approval",
           ":sel": selectedPhotoIds,
-          ":com": photoComments || {}
+          ":com": photoComments || {},
+          ":u": nowIso
         }
       });
       await docClient.send(fallbackCommand);
@@ -214,6 +219,27 @@ exports.submitSelections = async (eventId, body, headers, sendResponse) => {
       throw err;
     }
   }
+
+  const totalCount = (event.folders || []).reduce(
+    (sum, folder) => sum + (Array.isArray(folder.photos) ? folder.photos.length : 0),
+    0
+  );
+  const rejectedCount = Array.isArray(event.rejectedPhotoIds) ? event.rejectedPhotoIds.length : 0;
+
+  await createAdminNotification({
+    type: "event_finalised",
+    eventId,
+    eventName: event.eventName,
+    customerPhone: event.customerPhone || decoded.phone,
+    customerName: event.customerName,
+    folderId: null,
+    folderName: null,
+    selectedCount: selectedPhotoIds.length,
+    rejectedCount,
+    totalCount,
+    revision: 1,
+    createdAt: nowIso
+  });
 
   return sendResponse(200, { 
     message: "Selections successfully submitted!",
@@ -275,7 +301,8 @@ exports.saveProgress = async (eventId, body, headers, sendResponse) => {
   const decoded = verifyToken(headers);
   if (!decoded) return sendResponse(401, { error: "Unauthorized or expired token" });
 
-  const { selectedPhotoIds = [], rejectedPhotoIds = [], photoComments = {} } = body;
+  const { selectedPhotoIds = [], rejectedPhotoIds = [], photoComments = {} } = body || {};
+  const nowIso = new Date().toISOString();
 
   const command = new UpdateCommand({
     TableName: TABLE_NAME,
@@ -283,11 +310,12 @@ exports.saveProgress = async (eventId, body, headers, sendResponse) => {
       "PK": `PHONE#${decoded.phone}`,
       "SK": `EVENT#${eventId}`
     },
-    UpdateExpression: "SET selectedPhotoIds = :sel, rejectedPhotoIds = :rej, photoComments = :com",
+    UpdateExpression: "SET selectedPhotoIds = :sel, rejectedPhotoIds = :rej, photoComments = :com, updatedAt = :u",
     ExpressionAttributeValues: {
       ":sel": selectedPhotoIds,
       ":rej": rejectedPhotoIds,
-      ":com": photoComments
+      ":com": photoComments,
+      ":u": nowIso
     },
     ConditionExpression: "attribute_exists(PK)" // Ensure the event actually exists
   });
@@ -302,4 +330,224 @@ exports.saveProgress = async (eventId, body, headers, sendResponse) => {
     console.error("Error saving progress:", err);
     return sendResponse(500, { error: "Failed to save progress" });
   }
+};
+
+/**
+ * Helper to insert an Admin notification record into ADMIN#NOTIFICATIONS
+ */
+async function createAdminNotification({
+  type,
+  eventId,
+  eventName,
+  customerPhone,
+  customerName,
+  folderId,
+  folderName,
+  selectedCount,
+  rejectedCount,
+  totalCount,
+  revision,
+  createdAt
+}) {
+  const id = crypto.randomUUID();
+  const timestamp = createdAt || new Date().toISOString();
+  const item = {
+    PK: "ADMIN#NOTIFICATIONS",
+    SK: `NOTIF#${timestamp}#${id}`,
+    GSI1_PK: "TYPE#ADMIN_NOTIFICATION",
+    GSI1_SK: `DATE#${timestamp}`,
+    id,
+    type,
+    eventId: String(eventId),
+    eventName: eventName || "Event",
+    customerPhone: customerPhone || "",
+    customerName: customerName || "Client",
+    folderId: folderId !== undefined && folderId !== null ? String(folderId) : null,
+    folderName: folderName || null,
+    selectedCount: Number(selectedCount || 0),
+    rejectedCount: Number(rejectedCount || 0),
+    totalCount: Number(totalCount || 0),
+    revision: Number(revision || 1),
+    createdAt: timestamp,
+    readAt: null
+  };
+
+  await docClient.send(
+    new PutCommand({
+      TableName: TABLE_NAME,
+      Item: item
+    })
+  );
+
+  return item;
+}
+
+async function ensureFolderProgressMap(key) {
+  await docClient.send(
+    new UpdateCommand({
+      TableName: TABLE_NAME,
+      Key: key,
+      UpdateExpression: "SET folderProgress = if_not_exists(folderProgress, :emptyMap)",
+      ExpressionAttributeValues: { ":emptyMap": {} }
+    })
+  );
+}
+
+/**
+ * 6. Save Per-Folder Selection Progress & Notify Admin Portal
+ * Path: POST /api/v1/customer/events/:eventId/folders/:folderId/save
+ */
+exports.saveFolderProgress = async (eventId, folderId, body, headers, sendResponse) => {
+  const decoded = verifyToken(headers);
+  if (!decoded) return sendResponse(401, { error: "Unauthorized or expired token" });
+
+  const cleanEventId = String(eventId || "").trim();
+  const cleanFolderId = String(folderId || "").trim();
+  if (!cleanEventId || !cleanFolderId) {
+    return sendResponse(400, { error: "eventId and folderId are required" });
+  }
+
+  const queryRes = await docClient.send(
+    new QueryCommand({
+      TableName: TABLE_NAME,
+      KeyConditionExpression: "PK = :pk AND SK = :sk",
+      ExpressionAttributeValues: {
+        ":pk": `PHONE#${decoded.phone}`,
+        ":sk": `EVENT#${cleanEventId}`
+      }
+    })
+  );
+
+  if (!queryRes.Items || queryRes.Items.length === 0) {
+    return sendResponse(404, { error: "Event not found or you don't have access" });
+  }
+
+  const event = queryRes.Items[0];
+  const folders = decompressFolders(event.folders);
+  const targetFolder = (folders || []).find((f) => String(f.id) === cleanFolderId);
+
+  if (!targetFolder) {
+    return sendResponse(404, { error: "Folder not found in this event" });
+  }
+
+  const payload = body || {};
+  const selectedPhotoIds = Array.isArray(payload.selectedPhotoIds)
+    ? payload.selectedPhotoIds
+    : Array.isArray(event.selectedPhotoIds)
+      ? event.selectedPhotoIds
+      : [];
+  const rejectedPhotoIds = Array.isArray(payload.rejectedPhotoIds)
+    ? payload.rejectedPhotoIds
+    : Array.isArray(event.rejectedPhotoIds)
+      ? event.rejectedPhotoIds
+      : [];
+  const photoComments =
+    payload.photoComments && typeof payload.photoComments === "object" && !Array.isArray(payload.photoComments)
+      ? payload.photoComments
+      : event.photoComments && typeof event.photoComments === "object"
+        ? event.photoComments
+        : {};
+
+  // Compute authoritative counts for this folder without touching compressed binary `folders`
+  const folderPhotos = Array.isArray(targetFolder.photos) ? targetFolder.photos : [];
+  const totalCount = folderPhotos.length;
+  const selectedSet = new Set(selectedPhotoIds.map(String));
+  const rejectedSet = new Set(rejectedPhotoIds.map(String));
+
+  let selectedCount = 0;
+  let rejectedCount = 0;
+  for (const photo of folderPhotos) {
+    const pid = photo && photo.id !== undefined && photo.id !== null ? String(photo.id) : null;
+    if (!pid) continue;
+    if (selectedSet.has(pid)) {
+      selectedCount += 1;
+    } else if (rejectedSet.has(pid)) {
+      rejectedCount += 1;
+    }
+  }
+
+  const folderKey = String(targetFolder.id);
+  const folderName = targetFolder.name || payload.folderName || "Untitled Folder";
+  const existingMap =
+    event.folderProgress && typeof event.folderProgress === "object" && !Array.isArray(event.folderProgress)
+      ? event.folderProgress
+      : null;
+  const prevEntry = existingMap ? existingMap[folderKey] : null;
+  const prevRev = prevEntry && typeof prevEntry.revision === "number" ? prevEntry.revision : 0;
+  const revision = prevRev + 1;
+  const nowIso = new Date().toISOString();
+
+  const folderEntry = {
+    status: "saved",
+    folderName,
+    savedAt: nowIso,
+    selectedCount,
+    rejectedCount,
+    totalCount,
+    revision,
+    adminSeenAt: null,
+    adminDownloadedAt: null
+  };
+
+  const eventKey = { PK: event.PK, SK: event.SK };
+  if (!existingMap) {
+    await ensureFolderProgressMap(eventKey);
+  }
+
+  const updateParams = {
+    TableName: TABLE_NAME,
+    Key: eventKey,
+    UpdateExpression:
+      "SET selectedPhotoIds = :sel, rejectedPhotoIds = :rej, photoComments = :com, folderProgress.#fid = :fp, lastSavedFolderAt = :now, updatedAt = :now",
+    ExpressionAttributeNames: {
+      "#fid": folderKey
+    },
+    ExpressionAttributeValues: {
+      ":sel": selectedPhotoIds,
+      ":rej": rejectedPhotoIds,
+      ":com": photoComments,
+      ":fp": folderEntry,
+      ":now": nowIso
+    }
+  };
+
+  try {
+    await docClient.send(new UpdateCommand(updateParams));
+  } catch (err) {
+    if (err.name === "ValidationException" && err.message && err.message.includes("document path")) {
+      await ensureFolderProgressMap(eventKey);
+      await docClient.send(new UpdateCommand(updateParams));
+    } else {
+      throw err;
+    }
+  }
+
+  const notif = await createAdminNotification({
+    type: prevRev ? "folder_updated" : "folder_saved",
+    eventId: cleanEventId,
+    eventName: event.eventName,
+    customerPhone: event.customerPhone || decoded.phone,
+    customerName: event.customerName,
+    folderId: folderKey,
+    folderName,
+    selectedCount,
+    rejectedCount,
+    totalCount,
+    revision,
+    createdAt: nowIso
+  });
+
+  const mergedFolderProgress = {
+    ...(existingMap || {}),
+    [folderKey]: folderEntry
+  };
+
+  return sendResponse(200, {
+    message: "Folder saved successfully",
+    folderId: folderKey,
+    folderName,
+    folderProgress: mergedFolderProgress,
+    savedFolder: folderEntry,
+    notificationId: notif.id
+  });
 };

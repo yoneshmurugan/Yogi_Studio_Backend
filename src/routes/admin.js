@@ -267,3 +267,421 @@ exports.updateEvent = async (eventId, phone, body, sendResponse) => {
   const response = await docClient.send(command);
   return sendResponse(200, { event: response.Attributes });
 };
+
+/**
+ * 9. List Admin Notifications
+ * Path: GET /api/v1/admin/notifications
+ */
+exports.listNotifications = async (queryStringParameters, sendResponse) => {
+  const requestedLimit = parseInt(queryStringParameters?.limit, 10);
+  const limit = Number.isFinite(requestedLimit)
+    ? Math.min(Math.max(requestedLimit, 1), 100)
+    : 40;
+
+  const command = new QueryCommand({
+    TableName: TABLE_NAME,
+    KeyConditionExpression: "PK = :pk AND begins_with(SK, :skPrefix)",
+    ExpressionAttributeValues: {
+      ":pk": "ADMIN#NOTIFICATIONS",
+      ":skPrefix": "NOTIF#"
+    },
+    ScanIndexForward: false,
+    Limit: limit
+  });
+
+  const response = await docClient.send(command);
+  const items = response.Items || [];
+  const unreadCount = items.filter((n) => !n.readAt).length;
+  const notifications =
+    queryStringParameters?.unreadOnly === "true"
+      ? items.filter((n) => !n.readAt)
+      : items;
+
+  return sendResponse(200, {
+    unreadCount,
+    notifications
+  });
+};
+
+/**
+ * 10. Mark Single Admin Notification as Read
+ * Path: PATCH /api/v1/admin/notifications/:notifId/read
+ */
+exports.markNotificationRead = async (notifId, sendResponse) => {
+  const rawId = decodeURIComponent(String(notifId || "")).trim();
+  if (!rawId) {
+    return sendResponse(400, { error: "Notification ID is required" });
+  }
+
+  let targetSk = rawId.startsWith("NOTIF#") ? rawId : null;
+
+  if (!targetSk) {
+    let lastEvaluatedKey;
+    do {
+      const res = await docClient.send(
+        new QueryCommand({
+          TableName: TABLE_NAME,
+          KeyConditionExpression: "PK = :pk AND begins_with(SK, :skPrefix)",
+          ExpressionAttributeValues: {
+            ":pk": "ADMIN#NOTIFICATIONS",
+            ":skPrefix": "NOTIF#"
+          },
+          ScanIndexForward: false,
+          ExclusiveStartKey: lastEvaluatedKey
+        })
+      );
+      const match = (res.Items || []).find((item) => item.id === rawId || item.SK === rawId);
+      if (match) {
+        targetSk = match.SK;
+        break;
+      }
+      lastEvaluatedKey = res.LastEvaluatedKey;
+    } while (lastEvaluatedKey);
+  }
+
+  if (!targetSk) {
+    return sendResponse(404, { error: "Notification not found" });
+  }
+
+  const nowIso = new Date().toISOString();
+  try {
+    await docClient.send(
+      new UpdateCommand({
+        TableName: TABLE_NAME,
+        Key: {
+          PK: "ADMIN#NOTIFICATIONS",
+          SK: targetSk
+        },
+        UpdateExpression: "SET readAt = :now",
+        ExpressionAttributeValues: {
+          ":now": nowIso
+        },
+        ConditionExpression: "attribute_exists(PK)"
+      })
+    );
+  } catch (err) {
+    if (err.name === "ConditionalCheckFailedException") {
+      return sendResponse(404, { error: "Notification not found" });
+    }
+    throw err;
+  }
+
+  return sendResponse(200, {
+    message: "Notification marked as read",
+    id: rawId,
+    readAt: nowIso
+  });
+};
+
+/**
+ * 11. Mark All Admin Notifications as Read
+ * Path: POST /api/v1/admin/notifications/read-all
+ */
+exports.markAllNotificationsRead = async (sendResponse) => {
+  const nowIso = new Date().toISOString();
+  const unreadItems = [];
+  let lastEvaluatedKey;
+
+  do {
+    const res = await docClient.send(
+      new QueryCommand({
+        TableName: TABLE_NAME,
+        KeyConditionExpression: "PK = :pk AND begins_with(SK, :skPrefix)",
+        FilterExpression: "attribute_not_exists(readAt) OR readAt = :nullVal",
+        ExpressionAttributeValues: {
+          ":pk": "ADMIN#NOTIFICATIONS",
+          ":skPrefix": "NOTIF#",
+          ":nullVal": null
+        },
+        ExclusiveStartKey: lastEvaluatedKey
+      })
+    );
+    unreadItems.push(...(res.Items || []));
+    lastEvaluatedKey = res.LastEvaluatedKey;
+  } while (lastEvaluatedKey);
+
+  let updatedCount = 0;
+  for (let i = 0; i < unreadItems.length; i += 25) {
+    const batch = unreadItems.slice(i, i + 25);
+    await Promise.all(
+      batch.map((item) =>
+        docClient
+          .send(
+            new UpdateCommand({
+              TableName: TABLE_NAME,
+              Key: { PK: item.PK, SK: item.SK },
+              UpdateExpression: "SET readAt = :now",
+              ExpressionAttributeValues: { ":now": nowIso }
+            })
+          )
+          .then(() => {
+            updatedCount += 1;
+          })
+      )
+    );
+  }
+
+  return sendResponse(200, {
+    message: "All notifications marked as read",
+    updatedCount,
+    readAt: nowIso
+  });
+};
+
+/**
+ * 12. Acknowledge Folder Download (sets folderProgress.#fid.adminDownloadedAt)
+ * Path: PATCH /api/v1/admin/events/:eventId/folders/:folderId/acknowledge
+ */
+exports.acknowledgeFolderDownload = async (eventId, folderId, phone, body, sendResponse) => {
+  const cleanEventId = String(eventId || "").trim();
+  const cleanFolderId = String(folderId || "").trim();
+
+  if (!cleanEventId || !cleanFolderId) {
+    return sendResponse(400, { error: "Event ID and Folder ID are required" });
+  }
+
+  const rawPhone = phone || body?.phone;
+  let eventItem = null;
+
+  if (rawPhone) {
+    const cleanPhone = sanitizePhone(String(rawPhone));
+    const res = await docClient.send(
+      new QueryCommand({
+        TableName: TABLE_NAME,
+        KeyConditionExpression: "PK = :pk AND SK = :sk",
+        ExpressionAttributeValues: {
+          ":pk": `PHONE#${cleanPhone}`,
+          ":sk": `EVENT#${cleanEventId}`
+        }
+      })
+    );
+    eventItem = res.Items?.[0] || null;
+  }
+
+  if (!eventItem) {
+    let lastEvaluatedKey;
+    do {
+      const res = await docClient.send(
+        new QueryCommand({
+          TableName: TABLE_NAME,
+          IndexName: "GSI1",
+          KeyConditionExpression: "GSI1_PK = :typePk",
+          ExpressionAttributeValues: {
+            ":typePk": "TYPE#EVENT"
+          },
+          ScanIndexForward: false,
+          ExclusiveStartKey: lastEvaluatedKey
+        })
+      );
+      const found = (res.Items || []).find(
+        (item) => String(item.id) === cleanEventId || item.SK === `EVENT#${cleanEventId}`
+      );
+      if (found) {
+        eventItem = found;
+        break;
+      }
+      lastEvaluatedKey = res.LastEvaluatedKey;
+    } while (lastEvaluatedKey);
+  }
+
+  if (!eventItem) {
+    return sendResponse(404, { error: "Event not found" });
+  }
+
+  const nowIso = new Date().toISOString();
+  const folderKey = String(cleanFolderId);
+  const existingMap =
+    eventItem.folderProgress &&
+    typeof eventItem.folderProgress === "object" &&
+    !Array.isArray(eventItem.folderProgress)
+      ? eventItem.folderProgress
+      : null;
+
+  if (!existingMap) {
+    await docClient.send(
+      new UpdateCommand({
+        TableName: TABLE_NAME,
+        Key: { PK: eventItem.PK, SK: eventItem.SK },
+        UpdateExpression: "SET folderProgress = if_not_exists(folderProgress, :emptyMap)",
+        ExpressionAttributeValues: { ":emptyMap": {} }
+      })
+    );
+  }
+
+  let updatedEntry;
+  if (existingMap && existingMap[folderKey]) {
+    const seenAt = existingMap[folderKey].adminSeenAt || nowIso;
+    const res = await docClient.send(
+      new UpdateCommand({
+        TableName: TABLE_NAME,
+        Key: { PK: eventItem.PK, SK: eventItem.SK },
+        UpdateExpression:
+          "SET folderProgress.#fid.adminDownloadedAt = :now, folderProgress.#fid.adminSeenAt = :seenAt, updatedAt = :now",
+        ExpressionAttributeNames: {
+          "#fid": folderKey
+        },
+        ExpressionAttributeValues: {
+          ":now": nowIso,
+          ":seenAt": seenAt
+        },
+        ReturnValues: "ALL_NEW"
+      })
+    );
+    updatedEntry = res.Attributes?.folderProgress?.[folderKey] || {
+      ...existingMap[folderKey],
+      adminSeenAt: seenAt,
+      adminDownloadedAt: nowIso
+    };
+  } else {
+    updatedEntry = {
+      status: "downloaded",
+      savedAt: null,
+      selectedCount: 0,
+      rejectedCount: 0,
+      totalCount: 0,
+      revision: 0,
+      adminSeenAt: nowIso,
+      adminDownloadedAt: nowIso
+    };
+    await docClient.send(
+      new UpdateCommand({
+        TableName: TABLE_NAME,
+        Key: { PK: eventItem.PK, SK: eventItem.SK },
+        UpdateExpression: "SET folderProgress.#fid = :entry, updatedAt = :now",
+        ExpressionAttributeNames: {
+          "#fid": folderKey
+        },
+        ExpressionAttributeValues: {
+          ":entry": updatedEntry,
+          ":now": nowIso
+        }
+      })
+    );
+  }
+
+  return sendResponse(200, {
+    message: "Folder download acknowledged",
+    eventId: cleanEventId,
+    folderId: folderKey,
+    adminDownloadedAt: nowIso,
+    folderProgressEntry: updatedEntry
+  });
+};
+
+/**
+ * 13. Update User Phone Number (migrates PROFILE# and EVENT# items cleanly)
+ * Path: PATCH /api/v1/admin/users/:phone/phone
+ */
+exports.updateUserPhone = async (oldPhone, body, sendResponse) => {
+  const cleanOldPhone = sanitizePhone(String(oldPhone || ""));
+  const rawNewPhone = body?.newPhone || body?.phone;
+  const cleanNewPhone = sanitizePhone(String(rawNewPhone || ""));
+
+  if (!cleanOldPhone || !cleanNewPhone) {
+    return sendResponse(400, { error: "Current phone and new phone are required" });
+  }
+
+  if (cleanOldPhone === cleanNewPhone) {
+    return sendResponse(400, { error: "New phone number must be different from current phone" });
+  }
+
+  // Load all items for the existing user (PROFILE# and EVENT# items)
+  const oldItems = [];
+  let lastEvaluatedKey;
+  do {
+    const res = await docClient.send(
+      new QueryCommand({
+        TableName: TABLE_NAME,
+        KeyConditionExpression: "PK = :pk",
+        ExpressionAttributeValues: { ":pk": `PHONE#${cleanOldPhone}` },
+        ExclusiveStartKey: lastEvaluatedKey
+      })
+    );
+    oldItems.push(...(res.Items || []));
+    lastEvaluatedKey = res.LastEvaluatedKey;
+  } while (lastEvaluatedKey);
+
+  if (oldItems.length === 0) {
+    return sendResponse(404, { error: "User not found" });
+  }
+
+  // Ensure target phone partition has no existing items
+  const existingTarget = await docClient.send(
+    new QueryCommand({
+      TableName: TABLE_NAME,
+      KeyConditionExpression: "PK = :pk",
+      ExpressionAttributeValues: { ":pk": `PHONE#${cleanNewPhone}` },
+      Limit: 1
+    })
+  );
+
+  if (existingTarget.Items && existingTarget.Items.length > 0) {
+    return sendResponse(409, { error: "A user with this new phone number already exists" });
+  }
+
+  const nowIso = new Date().toISOString();
+  const migratedItems = oldItems.map((item) => {
+    const nextItem = {
+      ...item,
+      PK: `PHONE#${cleanNewPhone}`,
+      updatedAt: nowIso
+    };
+    if (String(item.SK || "").startsWith("PROFILE#")) {
+      nextItem.SK = `PROFILE#${cleanNewPhone}`;
+      nextItem.phone = cleanNewPhone;
+    } else if (String(item.SK || "").startsWith("EVENT#")) {
+      nextItem.customerPhone = cleanNewPhone;
+    }
+    return nextItem;
+  });
+
+  // Insert all migrated items first; roll back written items if any conditional put fails
+  const writtenKeys = [];
+  try {
+    for (const item of migratedItems) {
+      await docClient.send(
+        new PutCommand({
+          TableName: TABLE_NAME,
+          Item: item,
+          ConditionExpression: "attribute_not_exists(PK)"
+        })
+      );
+      writtenKeys.push({ PK: item.PK, SK: item.SK });
+    }
+  } catch (err) {
+    await Promise.all(
+      writtenKeys.map((key) =>
+        docClient.send(new DeleteCommand({ TableName: TABLE_NAME, Key: key })).catch(() => {})
+      )
+    );
+    if (err.name === "ConditionalCheckFailedException") {
+      return sendResponse(409, { error: "A user with this new phone number already exists" });
+    }
+    throw err;
+  }
+
+  // Delete old items after all migrated copies succeeded
+  for (let i = 0; i < oldItems.length; i += 25) {
+    const batch = oldItems.slice(i, i + 25);
+    await Promise.all(
+      batch.map((item) =>
+        docClient.send(
+          new DeleteCommand({
+            TableName: TABLE_NAME,
+            Key: { PK: item.PK, SK: item.SK }
+          })
+        )
+      )
+    );
+  }
+
+  const updatedProfile = migratedItems.find((item) => String(item.SK || "").startsWith("PROFILE#")) || null;
+
+  return sendResponse(200, {
+    message: "Phone number updated successfully",
+    oldPhone: cleanOldPhone,
+    newPhone: cleanNewPhone,
+    migratedCount: migratedItems.length,
+    user: updatedProfile
+  });
+};

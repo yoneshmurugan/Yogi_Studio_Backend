@@ -4,6 +4,15 @@
 const adminRoutes = require('../routes/admin');
 const customerRoutes = require('../routes/customer');
 const portfolioRoutes = require('../routes/portfolio');
+const aiEventsRoutes = require('../routes/aiEvents');
+
+function safeDecode(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
 
 // Allowed origins for CORS (Vercel Frontend + Local Dev + Mobile Capacitor)
 const ALLOWED_ORIGINS = [
@@ -16,7 +25,7 @@ const ALLOWED_ORIGINS = [
 ];
 
 exports.handler = async (event) => {
-  const { httpMethod, path, body, headers, queryStringParameters } = event;
+  const { httpMethod, path, body, headers, queryStringParameters, requestContext } = event;
   
   // Extract the Origin from the request headers
   const origin = headers?.origin || headers?.Origin || "";
@@ -68,7 +77,8 @@ exports.handler = async (event) => {
   let parsedBody = null;
   if (body) {
     try {
-      parsedBody = JSON.parse(body);
+      const rawBody = event.isBase64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body;
+      parsedBody = JSON.parse(rawBody);
     } catch (error) {
       return sendResponse(400, { error: "Invalid JSON payload" });
     }
@@ -113,9 +123,14 @@ exports.handler = async (event) => {
       if (path === "/api/v1/admin/users" && httpMethod === "GET") {
         return await adminRoutes.listUsers(queryStringParameters, sendResponse);
       }
+      const userPhoneMatch = path.match(/^\/api\/v1\/admin\/users\/([^\/]+)\/phone$/);
+      if (userPhoneMatch && httpMethod === "PATCH") {
+        const phone = safeDecode(userPhoneMatch[1]);
+        return await adminRoutes.updateUserPhone(phone, parsedBody, sendResponse);
+      }
       const userMatch = path.match(/^\/api\/v1\/admin\/users\/(.+)$/);
       if (userMatch && httpMethod === "DELETE") {
-        const phone = decodeURIComponent(userMatch[1]);
+        const phone = safeDecode(userMatch[1]);
         return await adminRoutes.deleteUser(phone, sendResponse);
       }
 
@@ -126,16 +141,47 @@ exports.handler = async (event) => {
       if (path === "/api/v1/admin/events" && httpMethod === "GET") {
         return await adminRoutes.listEvents(queryStringParameters, sendResponse);
       }
+      const folderAckMatch = path.match(/^\/api\/v1\/admin\/events\/([^\/]+)\/folders\/([^\/]+)\/acknowledge$/);
+      if (folderAckMatch && httpMethod === "PATCH") {
+        return await adminRoutes.acknowledgeFolderDownload(
+          safeDecode(folderAckMatch[1]),
+          safeDecode(folderAckMatch[2]),
+          queryStringParameters?.phone,
+          parsedBody,
+          sendResponse
+        );
+      }
       const eventMatch = path.match(/^\/api\/v1\/admin\/events\/([^\/]+)$/);
       if (eventMatch && httpMethod === "DELETE") {
-        const eventId = eventMatch[1];
+        const eventId = safeDecode(eventMatch[1]);
         const phone = queryStringParameters?.phone;
         return await adminRoutes.deleteEvent(eventId, phone, sendResponse);
       }
       if (eventMatch && httpMethod === "PATCH") {
-        const eventId = eventMatch[1];
+        const eventId = safeDecode(eventMatch[1]);
         const phone = queryStringParameters?.phone;
         return await adminRoutes.updateEvent(eventId, phone, parsedBody, sendResponse);
+      }
+
+      // Admin Notifications
+      if (path === "/api/v1/admin/notifications" && httpMethod === "GET") {
+        return await adminRoutes.listNotifications(queryStringParameters, sendResponse);
+      }
+      if (path === "/api/v1/admin/notifications/read-all" && httpMethod === "POST") {
+        return await adminRoutes.markAllNotificationsRead(sendResponse);
+      }
+      const notifReadMatch = path.match(/^\/api\/v1\/admin\/notifications\/([^\/]+)\/read$/);
+      if (notifReadMatch && httpMethod === "PATCH") {
+        return await adminRoutes.markNotificationRead(safeDecode(notifReadMatch[1]), sendResponse);
+      }
+
+      // AI Event Guest Push Notify & Admin Test Push
+      if (path === "/api/v1/admin/push/test" && httpMethod === "POST") {
+        return await aiEventsRoutes.sendTestPush(parsedBody, sendResponse);
+      }
+      const aiNotifyMatch = path.match(/^\/api\/v1\/admin\/ai-events\/([^\/]+)\/notify$/);
+      if (aiNotifyMatch && httpMethod === "POST") {
+        return await aiEventsRoutes.notifyAiEventGuests(safeDecode(aiNotifyMatch[1]), sendResponse);
       }
 
       // Portfolio Management
@@ -153,6 +199,28 @@ exports.handler = async (event) => {
     if (path.startsWith("/api/v1/public")) {
       if (path === "/api/v1/public/portfolio" && httpMethod === "GET") {
         return await portfolioRoutes.getPortfolio(queryStringParameters, sendResponse);
+      }
+
+      const aiSubMatch = path.match(/^\/api\/v1\/public\/ai-events\/([^\/]+)\/subscribe$/);
+      if (aiSubMatch && httpMethod === "POST") {
+        return await aiEventsRoutes.subscribeAiEvent(safeDecode(aiSubMatch[1]), parsedBody, sendResponse);
+      }
+
+      const aiUnsubMatch = path.match(/^\/api\/v1\/public\/ai-events\/([^\/]+)\/unsubscribe$/);
+      if (aiUnsubMatch && httpMethod === "POST") {
+        return await aiEventsRoutes.unsubscribeAiEvent(safeDecode(aiUnsubMatch[1]), parsedBody, sendResponse);
+      }
+
+      if (path === "/api/v1/public/push-devices/register" && httpMethod === "POST") {
+        return await aiEventsRoutes.registerPushDevice(parsedBody, sendResponse);
+      }
+
+      if (path === "/api/v1/public/deferred-link" && httpMethod === "POST") {
+        return await aiEventsRoutes.createDeferredLink(parsedBody, headers, requestContext, sendResponse);
+      }
+
+      if (path === "/api/v1/public/deferred-link/claim" && httpMethod === "POST") {
+        return await aiEventsRoutes.claimDeferredLink(parsedBody, headers, requestContext, sendResponse);
       }
     }
 
@@ -191,8 +259,20 @@ exports.handler = async (event) => {
       // Save Photo Selection Progress (Cross-device sync)
       const progressMatch = path.match(/^\/api\/v1\/customer\/events\/([^\/]+)\/progress$/);
       if (progressMatch && httpMethod === "PATCH") {
-        const eventId = progressMatch[1];
+        const eventId = safeDecode(progressMatch[1]);
         return await customerRoutes.saveProgress(eventId, parsedBody, headers, sendResponse);
+      }
+
+      // Save Per-Folder Selection Progress & Notify Admin
+      const folderSaveMatch = path.match(/^\/api\/v1\/customer\/events\/([^\/]+)\/folders\/([^\/]+)\/save$/);
+      if (folderSaveMatch && httpMethod === "POST") {
+        return await customerRoutes.saveFolderProgress(
+          safeDecode(folderSaveMatch[1]),
+          safeDecode(folderSaveMatch[2]),
+          parsedBody,
+          headers,
+          sendResponse
+        );
       }
     }
 

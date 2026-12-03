@@ -20,6 +20,7 @@ provider:
     DYNAMODB_TABLE: YogiStudioData-${self:provider.stage}
     JWT_SECRET: ${env:JWT_SECRET}
     ADMIN_EMAIL: ${env:ADMIN_EMAIL}
+    FIREBASE_SERVICE_ACCOUNT_JSON: ${env:FIREBASE_SERVICE_ACCOUNT_JSON, ''}
   iam:
     role:
       statements:
