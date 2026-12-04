@@ -629,7 +629,7 @@ exports.updateUserPhone = async (oldPhone, body, sendResponse) => {
     if (String(item.SK || "").startsWith("PROFILE#")) {
       nextItem.SK = `PROFILE#${cleanNewPhone}`;
       nextItem.phone = cleanNewPhone;
-    } else if (String(item.SK || "").startsWith("EVENT#")) {
+    } else if (String(item.SK || "").startsWith("EVENT#") || String(item.SK || "").startsWith("PUSH#")) {
       nextItem.customerPhone = cleanNewPhone;
     }
     return nextItem;

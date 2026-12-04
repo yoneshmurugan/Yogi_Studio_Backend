@@ -128,6 +128,11 @@ exports.handler = async (event) => {
         const phone = safeDecode(userPhoneMatch[1]);
         return await adminRoutes.updateUserPhone(phone, parsedBody, sendResponse);
       }
+      const userRemindMatch = path.match(/^\/api\/v1\/admin\/users\/([^\/]+)\/remind$/);
+      if (userRemindMatch && httpMethod === "POST") {
+        const phone = safeDecode(userRemindMatch[1]);
+        return await aiEventsRoutes.remindUserSelection(phone, parsedBody, sendResponse);
+      }
       const userMatch = path.match(/^\/api\/v1\/admin\/users\/(.+)$/);
       if (userMatch && httpMethod === "DELETE") {
         const phone = safeDecode(userMatch[1]);
@@ -169,6 +174,12 @@ exports.handler = async (event) => {
       }
       if (path === "/api/v1/admin/notifications/read-all" && httpMethod === "POST") {
         return await adminRoutes.markAllNotificationsRead(sendResponse);
+      }
+      if (path === "/api/v1/admin/notifications/broadcast" && httpMethod === "POST") {
+        return await aiEventsRoutes.broadcastAdminPush(parsedBody, sendResponse);
+      }
+      if (path === "/api/v1/admin/push-history" && httpMethod === "GET") {
+        return await aiEventsRoutes.getAdminPushHistory(queryStringParameters, sendResponse);
       }
       const notifReadMatch = path.match(/^\/api\/v1\/admin\/notifications\/([^\/]+)\/read$/);
       if (notifReadMatch && httpMethod === "PATCH") {
@@ -235,6 +246,19 @@ exports.handler = async (event) => {
       // Pre-check phone
       if (path === "/api/v1/customer/auth/check-phone" && httpMethod === "POST") {
         return await customerRoutes.checkPhone(parsedBody, sendResponse);
+      }
+
+      // Silent 365-day session refresh
+      if (path === "/api/v1/customer/auth/refresh" && httpMethod === "POST") {
+        return await customerRoutes.refreshSession(headers, sendResponse);
+      }
+
+      // Customer push token binding & sign-out cleanup
+      if (path === "/api/v1/customer/push/register" && httpMethod === "POST") {
+        return await aiEventsRoutes.registerCustomerPush(parsedBody, headers, sendResponse);
+      }
+      if (path === "/api/v1/customer/push/unregister" && httpMethod === "POST") {
+        return await aiEventsRoutes.unregisterCustomerPush(parsedBody, headers, sendResponse);
       }
       
       // Fetch Active Gallery Data

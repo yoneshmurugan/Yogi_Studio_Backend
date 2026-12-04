@@ -13,7 +13,7 @@ const JWT_SECRET = process.env.JWT_SECRET || "yogi-studio-super-secret-key";
  * Path: POST /api/v1/customer/auth/verify-otp
  */
 exports.verifyCustomerOtp = async (body, sendResponse) => {
-  const { phone } = body;
+  const { phone } = body || {};
 
   if (!phone) {
     return sendResponse(400, { error: "Phone number is required" });
@@ -34,13 +34,14 @@ exports.verifyCustomerOtp = async (body, sendResponse) => {
     return sendResponse(404, { error: "No events found for this phone number." });
   }
 
-  // Generate a secure backend session token valid for 180 days (independent of Firebase OTP)
-  const token = jwt.sign({ phone: cleanPhone }, JWT_SECRET, { expiresIn: "180d" });
+  // Generate a secure backend session token valid for 365 days (independent of Firebase OTP)
+  const token = jwt.sign({ phone: cleanPhone }, JWT_SECRET, { expiresIn: "365d" });
 
   return sendResponse(200, { 
     message: "Login successful", 
     token,
-    user: { phone: cleanPhone } 
+    user: { phone: cleanPhone },
+    expiresInDays: 365
   });
 };
 
@@ -50,7 +51,7 @@ exports.verifyCustomerOtp = async (body, sendResponse) => {
  * Checks if a phone number exists in the database BEFORE sending OTP to save SMS costs.
  */
 exports.checkPhone = async (body, sendResponse) => {
-  const { phone } = body;
+  const { phone } = body || {};
   if (!phone) return sendResponse(400, { error: "Phone number is required" });
 
   const cleanPhone = sanitizePhone(phone);
@@ -75,15 +76,53 @@ exports.checkPhone = async (body, sendResponse) => {
  * Helper function to extract and verify the JWT from headers
  */
 const verifyToken = (headers) => {
-  const authHeader = headers.Authorization || headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const authHeader = headers?.Authorization || headers?.authorization;
+  if (!authHeader || typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) return null;
   
-  const token = authHeader.split(" ")[1];
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
   try {
     return jwt.verify(token, JWT_SECRET);
   } catch (err) {
     return null;
   }
+};
+exports.verifyToken = verifyToken;
+
+/**
+ * 1.6 Silent Session Refresh (365-day sliding renewal)
+ * Path: POST /api/v1/customer/auth/refresh
+ */
+exports.refreshSession = async (headers, sendResponse) => {
+  const decoded = verifyToken(headers);
+  if (!decoded || !decoded.phone) {
+    return sendResponse(401, { error: "Unauthorized or expired token" });
+  }
+
+  const cleanPhone = sanitizePhone(String(decoded.phone));
+  if (!cleanPhone) {
+    return sendResponse(401, { error: "Unauthorized or expired token" });
+  }
+
+  const command = new QueryCommand({
+    TableName: TABLE_NAME,
+    KeyConditionExpression: "PK = :pk",
+    ExpressionAttributeValues: { ":pk": `PHONE#${cleanPhone}` },
+    Limit: 1
+  });
+
+  const response = await docClient.send(command);
+  if (!response.Items || response.Items.length === 0) {
+    return sendResponse(401, { error: "Account not found or no longer active" });
+  }
+
+  const token = jwt.sign({ phone: cleanPhone }, JWT_SECRET, { expiresIn: "365d" });
+
+  return sendResponse(200, {
+    token,
+    user: { phone: cleanPhone },
+    expiresInDays: 365
+  });
 };
 
 /**

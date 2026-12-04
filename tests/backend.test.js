@@ -816,3 +816,392 @@ test('apiHandler routes: AI push subscribe/notify/cleanup, deferred links, folde
     messagingInst.sendEachForMulticast = origSendEach;
   }
 });
+
+test('365d customer session, refresh, customer push binding, user reminders, broadcast & push-history', async () => {
+  const mockDb = createInMemoryDynamoMock();
+  const origSend = dbModule.docClient.send;
+  dbModule.docClient.send = mockDb.send;
+
+  const authInst = firebaseAdmin.auth();
+  const messagingInst = firebaseAdmin.messaging();
+  const origVerifyIdToken = authInst.verifyIdToken;
+  const origSendEach = messagingInst.sendEachForMulticast;
+  const sentMulticasts = [];
+
+  authInst.verifyIdToken = async (token) => {
+    if (token === 'valid-admin-token') return { email: 'admin@yogi.studio' };
+    throw new Error('Invalid token');
+  };
+
+  messagingInst.sendEachForMulticast = async (msg) => {
+    sentMulticasts.push(msg);
+    const responses = msg.tokens.map((tok, i) => {
+      if (tok.includes('stale')) {
+        return { success: false, error: { code: 'messaging/registration-token-not-registered', message: 'Not registered' } };
+      }
+      return { success: true, messageId: `msg-${i}` };
+    });
+    const successCount = responses.filter((r) => r.success).length;
+    return {
+      successCount,
+      failureCount: responses.length - successCount,
+      responses
+    };
+  };
+
+  try {
+    const phoneA = '+919876500001';
+    const phoneB = '+919876500002';
+    const phoneC = '+919876500003';
+    const nowIso = new Date().toISOString();
+
+    // Seed profiles & events:
+    // phoneA: active event (pending selection)
+    // phoneB: selection_in_progress event (pending selection)
+    // phoneC: awaiting_approval event (NOT pending selection)
+    mockDb.store.set(`PHONE#${phoneA}\u0000PROFILE#${phoneA}`, {
+      PK: `PHONE#${phoneA}`,
+      SK: `PROFILE#${phoneA}`,
+      GSI1_PK: 'TYPE#USER',
+      GSI1_SK: `DATE#${nowIso}`,
+      name: 'Priya Sharma',
+      phone: phoneA,
+      status: 'active'
+    });
+    mockDb.store.set(`PHONE#${phoneA}\u0000EVENT#evt-a1`, {
+      PK: `PHONE#${phoneA}`,
+      SK: 'EVENT#evt-a1',
+      GSI1_PK: 'TYPE#EVENT',
+      GSI1_SK: `DATE#${nowIso}`,
+      id: 'evt-a1',
+      customerPhone: phoneA,
+      customerName: 'Priya Sharma',
+      eventName: 'Priya Haldi',
+      status: 'active',
+      createdAt: nowIso,
+      updatedAt: nowIso
+    });
+    mockDb.store.set(`PHONE#${phoneB}\u0000PROFILE#${phoneB}`, {
+      PK: `PHONE#${phoneB}`,
+      SK: `PROFILE#${phoneB}`,
+      GSI1_PK: 'TYPE#USER',
+      GSI1_SK: `DATE#${nowIso}`,
+      name: 'Arjun Mehta',
+      phone: phoneB,
+      status: 'active'
+    });
+    mockDb.store.set(`PHONE#${phoneB}\u0000EVENT#evt-b1`, {
+      PK: `PHONE#${phoneB}`,
+      SK: 'EVENT#evt-b1',
+      GSI1_PK: 'TYPE#EVENT',
+      GSI1_SK: `DATE#${nowIso}`,
+      id: 'evt-b1',
+      customerPhone: phoneB,
+      customerName: 'Arjun Mehta',
+      eventName: 'Arjun Reception',
+      status: 'selection_in_progress',
+      createdAt: nowIso,
+      updatedAt: nowIso
+    });
+    mockDb.store.set(`PHONE#${phoneC}\u0000EVENT#evt-c1`, {
+      PK: `PHONE#${phoneC}`,
+      SK: 'EVENT#evt-c1',
+      GSI1_PK: 'TYPE#EVENT',
+      GSI1_SK: `DATE#${nowIso}`,
+      id: 'evt-c1',
+      customerPhone: phoneC,
+      customerName: 'Completed Client',
+      eventName: 'Completed Wedding',
+      status: 'awaiting_approval',
+      createdAt: nowIso,
+      updatedAt: nowIso
+    });
+
+    // --- 1. 365-Day OTP Token & Silent Refresh ---
+    const otpRes = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/auth/verify-otp',
+      headers: {},
+      body: JSON.stringify({ phone: '+91 98765 00001' })
+    });
+    assert.equal(otpRes.statusCode, 200);
+    const otpBody = JSON.parse(otpRes.body);
+    assert.equal(otpBody.expiresInDays, 365);
+    assert.equal(otpBody.user.phone, phoneA);
+    const decodedOtpJwt = jwt.verify(otpBody.token, process.env.JWT_SECRET);
+    assert.equal(decodedOtpJwt.phone, phoneA);
+    assert.equal(decodedOtpJwt.exp - decodedOtpJwt.iat, 365 * 24 * 60 * 60);
+
+    // Unauthenticated refresh -> 401
+    const unauthRefresh = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/auth/refresh',
+      headers: {},
+      body: null
+    });
+    assert.equal(unauthRefresh.statusCode, 401);
+
+    // Valid refresh -> 200 with renewed 365d token
+    const refreshRes = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/auth/refresh',
+      headers: { authorization: `Bearer ${otpBody.token}` },
+      body: null
+    });
+    assert.equal(refreshRes.statusCode, 200);
+    const refreshBody = JSON.parse(refreshRes.body);
+    assert.equal(refreshBody.expiresInDays, 365);
+    assert.equal(refreshBody.user.phone, phoneA);
+    const decodedRefreshed = jwt.verify(refreshBody.token, process.env.JWT_SECRET);
+    assert.equal(decodedRefreshed.exp - decodedRefreshed.iat, 365 * 24 * 60 * 60);
+
+    // Refresh for deleted/non-existent phone -> 401
+    const ghostToken = jwt.sign({ phone: '+919999999999' }, process.env.JWT_SECRET, { expiresIn: '365d' });
+    const ghostRefresh = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/auth/refresh',
+      headers: { authorization: `Bearer ${ghostToken}` },
+      body: null
+    });
+    assert.equal(ghostRefresh.statusCode, 401);
+
+    // --- 2. Customer Push Register & Unregister ---
+    const tokenB = jwt.sign({ phone: phoneB }, process.env.JWT_SECRET, { expiresIn: '365d' });
+    const tokenC = jwt.sign({ phone: phoneC }, process.env.JWT_SECRET, { expiresIn: '365d' });
+
+    const regUnauth = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/push/register',
+      headers: {},
+      body: JSON.stringify({ deviceToken: 'fcm-a-valid', platform: 'ios' })
+    });
+    assert.equal(regUnauth.statusCode, 401);
+
+    // Register valid + stale token for phoneA, valid for phoneB and phoneC
+    const regA1 = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/push/register',
+      headers: { authorization: `Bearer ${otpBody.token}` },
+      body: JSON.stringify({ deviceToken: 'fcm-a-valid', platform: 'ios' })
+    });
+    assert.equal(regA1.statusCode, 200);
+    assert.deepEqual(JSON.parse(regA1.body).phone, phoneA);
+    assert.equal(JSON.parse(regA1.body).registered, true);
+
+    const aHash = crypto.createHash('sha256').update('fcm-a-valid').digest('hex');
+    const phoneAPushItem = mockDb.store.get(`PHONE#${phoneA}\u0000PUSH#${aHash}`);
+    assert.ok(phoneAPushItem);
+    assert.equal(phoneAPushItem.deviceToken, 'fcm-a-valid');
+    const nowSec = Math.floor(Date.now() / 1000);
+    assert.ok(phoneAPushItem.ttl >= nowSec + 89 * 86400 && phoneAPushItem.ttl <= nowSec + 91 * 86400);
+
+    const globalAItem = mockDb.store.get(`PUSH_DEVICES#ALL\u0000TOKEN#${aHash}`);
+    assert.ok(globalAItem);
+    assert.equal(globalAItem.customerPhone, phoneA);
+
+    // Subsequent public push-devices/register should NOT wipe customerPhone
+    await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/push-devices/register',
+      headers: {},
+      body: JSON.stringify({ deviceToken: 'fcm-a-valid', platform: 'ios' })
+    });
+    assert.equal(mockDb.store.get(`PUSH_DEVICES#ALL\u0000TOKEN#${aHash}`).customerPhone, phoneA);
+
+    await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/push/register',
+      headers: { authorization: `Bearer ${otpBody.token}` },
+      body: JSON.stringify({ deviceToken: 'fcm-a-stale', platform: 'android' })
+    });
+    await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/push/register',
+      headers: { authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({ deviceToken: 'fcm-b-valid', platform: 'android' })
+    });
+    await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/push/register',
+      headers: { authorization: `Bearer ${tokenC}` },
+      body: JSON.stringify({ deviceToken: 'fcm-c-valid', platform: 'ios' })
+    });
+
+    // Anonymous app-only device (no customer account)
+    await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/push-devices/register',
+      headers: {},
+      body: JSON.stringify({ deviceToken: 'fcm-anon-valid', platform: 'ios' })
+    });
+
+    // --- 3. Per-User Selection Reminder ---
+    // User with no registered devices returns 200 with clear message
+    const remindNoDev = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: `/api/v1/admin/users/${encodeURIComponent('+919876599999')}/remind`,
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({})
+    });
+    assert.equal(remindNoDev.statusCode, 200);
+    const remindNoDevBody = JSON.parse(remindNoDev.body);
+    assert.equal(remindNoDevBody.registeredDevices, 0);
+    assert.match(remindNoDevBody.message, /hasn't opened/i);
+
+    // Remind phoneA without body params -> auto-detects Priya Sharma & Priya Haldi, cleans stale token
+    sentMulticasts.length = 0;
+    const remindA = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: `/api/v1/admin/users/${encodeURIComponent(phoneA)}/remind`,
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({})
+    });
+    assert.equal(remindA.statusCode, 200);
+    const remindABody = JSON.parse(remindA.body);
+    assert.equal(remindABody.registeredDevices, 2);
+    assert.equal(remindABody.sentCount, 1);
+    assert.equal(remindABody.failedCount, 1);
+    assert.equal(remindABody.cleanedCount, 1);
+    assert.equal(sentMulticasts[0].notification.title, 'Complete Your Photo Selection');
+    assert.ok(sentMulticasts[0].notification.body.includes('Priya Sharma'));
+    assert.ok(sentMulticasts[0].notification.body.includes('Priya Haldi'));
+    assert.equal(sentMulticasts[0].data.route, '/client/photoselection/evt-a1');
+    assert.equal(sentMulticasts[0].data.eventId, 'evt-a1');
+
+    // Stale token deleted from both PHONE#A and PUSH_DEVICES#ALL
+    const staleHash = crypto.createHash('sha256').update('fcm-a-stale').digest('hex');
+    assert.equal(mockDb.store.has(`PHONE#${phoneA}\u0000PUSH#${staleHash}`), false);
+    assert.equal(mockDb.store.has(`PUSH_DEVICES#ALL\u0000TOKEN#${staleHash}`), false);
+
+    // --- 4. Admin Broadcast (pending_clients, specific_client, all_devices, ai_event, direct_token) ---
+    // 4a. pending_clients -> reaches phoneA + phoneB only (excludes phoneC awaiting_approval and anon)
+    sentMulticasts.length = 0;
+    const bcPending = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/admin/notifications/broadcast',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({
+        audience: 'pending_clients',
+        title: 'Finish Your Album Selection',
+        body: 'Tap to review your pending wedding photos.',
+        route: '/client',
+        templateId: 'selection_reminder'
+      })
+    });
+    assert.equal(bcPending.statusCode, 200);
+    const bcPendingBody = JSON.parse(bcPending.body);
+    assert.equal(bcPendingBody.audience, 'pending_clients');
+    assert.equal(bcPendingBody.registeredDevices, 2);
+    assert.equal(bcPendingBody.sentCount, 2);
+    assert.deepEqual(sentMulticasts[0].tokens.slice().sort(), ['fcm-a-valid', 'fcm-b-valid']);
+    assert.equal(sentMulticasts[0].data.route, '/client');
+    assert.equal(sentMulticasts[0].data.templateId, 'selection_reminder');
+
+    // 4b. specific_client -> reaches phoneB only
+    sentMulticasts.length = 0;
+    const bcSpecific = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/admin/notifications/broadcast',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({
+        audience: 'specific_client',
+        targetId: phoneB,
+        title: 'VIP Studio Update',
+        body: 'Special album offer for Arjun!',
+        route: '/client/photoselection/evt-b1'
+      })
+    });
+    assert.equal(bcSpecific.statusCode, 200);
+    const bcSpecificBody = JSON.parse(bcSpecific.body);
+    assert.equal(bcSpecificBody.sentCount, 1);
+    assert.deepEqual(sentMulticasts[0].tokens, ['fcm-b-valid']);
+
+    // 4c. all_devices -> reaches all 4 active global tokens (A, B, C, anon)
+    sentMulticasts.length = 0;
+    const bcAll = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/admin/notifications/broadcast',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({
+        audience: 'all_devices',
+        title: 'Wedding Season Booking Offer',
+        body: 'Book your 2027 wedding shoot and save 15%!',
+        route: '/#portfolio',
+        templateId: 'wedding_season'
+      })
+    });
+    assert.equal(bcAll.statusCode, 200);
+    const bcAllBody = JSON.parse(bcAll.body);
+    assert.equal(bcAllBody.registeredDevices, 4);
+    assert.equal(bcAllBody.sentCount, 4);
+    assert.ok(bcAllBody.historyItem.SK.startsWith('HIST#'));
+
+    // 4d. ai_event & direct_token
+    await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/ai-events/RECEPTION26/subscribe',
+      headers: {},
+      body: JSON.stringify({ deviceToken: 'fcm-ai-guest-1', platform: 'ios' })
+    });
+    const bcAi = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/admin/notifications/broadcast',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({
+        audience: 'ai_event',
+        targetId: 'RECEPTION26',
+        title: 'Reception AI Gallery Ready',
+        body: 'Find your photos instantly!',
+        route: '/ai-search'
+      })
+    });
+    assert.equal(bcAi.statusCode, 200);
+    assert.equal(JSON.parse(bcAi.body).sentCount, 1);
+
+    await new Promise((r) => setTimeout(r, 5));
+    const bcDirect = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/admin/notifications/broadcast',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({
+        audience: 'direct_token',
+        deviceToken: 'fcm-direct-test-tok',
+        title: 'Direct Test',
+        body: 'Testing direct device push',
+        route: '/'
+      })
+    });
+    assert.equal(bcDirect.statusCode, 200);
+    assert.equal(JSON.parse(bcDirect.body).sentCount, 1);
+
+    // --- 5. Admin Push History & Stats ---
+    const histRes = await apiHandler.handler({
+      httpMethod: 'GET',
+      path: '/api/v1/admin/push-history',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      queryStringParameters: {}
+    });
+    assert.equal(histRes.statusCode, 200);
+    const histBody = JSON.parse(histRes.body);
+    assert.equal(histBody.history.length, 6); // 1 remind + 5 broadcasts
+    assert.equal(histBody.history[0].audience, 'direct_token'); // newest first
+    assert.equal(histBody.stats.totalRegisteredDevices, 5); // fcm-a, fcm-b, fcm-c, fcm-anon, fcm-ai-guest-1
+    assert.equal(histBody.stats.pendingClientsCount, 2); // phoneA + phoneB
+
+    // --- 6. Customer Push Unregister on Sign Out ---
+    const unregRes = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/customer/push/unregister',
+      headers: { authorization: `Bearer ${otpBody.token}` },
+      body: JSON.stringify({ deviceToken: 'fcm-a-valid' })
+    });
+    assert.equal(unregRes.statusCode, 200);
+    assert.equal(JSON.parse(unregRes.body).unregistered, true);
+    assert.equal(mockDb.store.has(`PHONE#${phoneA}\u0000PUSH#${aHash}`), false);
+    assert.equal(mockDb.store.has(`PUSH_DEVICES#ALL\u0000TOKEN#${aHash}`), true);
+  } finally {
+    dbModule.docClient.send = origSend;
+    authInst.verifyIdToken = origVerifyIdToken;
+    messagingInst.sendEachForMulticast = origSendEach;
+  }
+});
