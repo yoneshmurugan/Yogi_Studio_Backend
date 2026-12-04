@@ -37,6 +37,7 @@ const dbModule = require(path.join(BACKEND_ROOT, 'src/utils/db'));
 const firebaseAdmin = require(path.join(BACKEND_ROOT, 'src/utils/firebaseAdmin'));
 const matchFace = require(path.join(BACKEND_ROOT, 'src/handlers/matchFace'));
 const apiHandler = require(path.join(BACKEND_ROOT, 'src/handlers/apiHandler'));
+const leadsRoutes = require(path.join(BACKEND_ROOT, 'src/routes/leads'));
 
 /**
  * Estimate DynamoDB item byte size conservatively.
@@ -109,6 +110,12 @@ function createInMemoryDynamoMock() {
     const name = command.constructor?.name;
     const input = command.input || {};
 
+    if (name === 'GetCommand') {
+      const ks = keyStr(input.Key);
+      const item = store.get(ks);
+      return item ? { Item: clone(item) } : {};
+    }
+
     if (name === 'PutCommand') {
       const item = clone(input.Item);
       const ks = keyStr(item);
@@ -177,7 +184,11 @@ function createInMemoryDynamoMock() {
       const existing = store.get(ks) ? clone(store.get(ks)) : { PK: input.Key.PK, SK: input.Key.SK };
       const names = input.ExpressionAttributeNames || {};
       const values = input.ExpressionAttributeValues || {};
-      const setExpr = String(input.UpdateExpression || '').replace(/^SET\s+/i, '');
+      const rawUpdate = String(input.UpdateExpression || '').trim();
+      const addIdx = rawUpdate.search(/\bADD\s+/i);
+      const setPart = addIdx >= 0 ? rawUpdate.slice(0, addIdx).trim() : rawUpdate;
+      const addPart = addIdx >= 0 ? rawUpdate.slice(addIdx).replace(/^ADD\s+/i, '').trim() : '';
+      const setExpr = setPart.replace(/^SET\s+/i, '').trim();
 
       // Split top-level assignments while ignoring commas inside if_not_exists(...)
       const assignments = [];
@@ -194,6 +205,7 @@ function createInMemoryDynamoMock() {
       if (start < setExpr.length) assignments.push(setExpr.slice(start).trim());
 
       for (const assign of assignments) {
+        if (!assign) continue;
         const eqIdx = assign.indexOf('=');
         const lhs = assign.slice(0, eqIdx).trim();
         const rhs = assign.slice(eqIdx + 1).trim();
@@ -211,6 +223,17 @@ function createInMemoryDynamoMock() {
           cur = cur[seg];
         }
         cur[parts[parts.length - 1]] = newVal;
+      }
+
+      if (addPart) {
+        for (const addClause of addPart.split(',')) {
+          const tokens = addClause.trim().split(/\s+/);
+          if (tokens.length === 2) {
+            const field = resolveName(tokens[0], names);
+            const inc = Number(values[tokens[1]] || 0);
+            existing[field] = Number(existing[field] || 0) + inc;
+          }
+        }
       }
 
       store.set(ks, existing);
@@ -1199,6 +1222,261 @@ test('365d customer session, refresh, customer push binding, user reminders, bro
     assert.equal(JSON.parse(unregRes.body).unregistered, true);
     assert.equal(mockDb.store.has(`PHONE#${phoneA}\u0000PUSH#${aHash}`), false);
     assert.equal(mockDb.store.has(`PUSH_DEVICES#ALL\u0000TOKEN#${aHash}`), true);
+  } finally {
+    dbModule.docClient.send = origSend;
+    authInst.verifyIdToken = origVerifyIdToken;
+    messagingInst.sendEachForMulticast = origSendEach;
+  }
+});
+
+test('Phase 3: lead validators, capture, website enquiry, event funnel stats & admin hot-lead push', async () => {
+  // --- 1. Validator unit checks ---
+  assert.equal(leadsRoutes.validateLeadName('Priya Sharma').valid, true);
+  assert.equal(leadsRoutes.validateLeadName('A. K').valid, true);
+  assert.equal(leadsRoutes.validateLeadName('A').valid, false);
+  assert.equal(leadsRoutes.validateLeadName('A'.repeat(61)).valid, false);
+  assert.equal(leadsRoutes.validateLeadName('Rahul123').valid, false);
+  assert.equal(leadsRoutes.validateLeadName('A.').valid, false); // < 2 letters
+  assert.equal(leadsRoutes.validateLeadName('Raaahul').valid, false); // 3+ repeated chars
+  for (const dummy of ['test', 'Test User', 'asdf', 'qwerty', 'demo', 'guest', 'user', 'null', 'none']) {
+    assert.equal(leadsRoutes.validateLeadName(dummy).valid, false, `Expected dummy name "${dummy}" to fail`);
+  }
+
+  assert.equal(leadsRoutes.validateWhatsAppPhone('+91 98401 23456').valid, true);
+  assert.equal(leadsRoutes.validateWhatsAppPhone('+91 98401 23456').phone, '+919840123456');
+  assert.equal(leadsRoutes.validateWhatsAppPhone('9840123456').valid, true);
+  assert.equal(leadsRoutes.validateWhatsAppPhone('+1 415 555 2671').valid, true);
+  assert.equal(leadsRoutes.validateWhatsAppPhone('5840123456').valid, false); // India must start 6-9
+  assert.equal(leadsRoutes.validateWhatsAppPhone('+915840123456').valid, false);
+  assert.equal(leadsRoutes.validateWhatsAppPhone('9999999999').valid, false); // repeated
+  assert.equal(leadsRoutes.validateWhatsAppPhone('1234567890').valid, false); // sequential
+  assert.equal(leadsRoutes.validateWhatsAppPhone('9876543210').valid, false); // sequential
+  assert.equal(leadsRoutes.validateWhatsAppPhone('9191919191').valid, false); // <3 unique digits
+  assert.equal(leadsRoutes.validateWhatsAppPhone('12345').valid, false); // too short
+
+  const mockDb = createInMemoryDynamoMock();
+  const origSend = dbModule.docClient.send;
+  dbModule.docClient.send = mockDb.send;
+
+  const authInst = firebaseAdmin.auth();
+  const origVerifyIdToken = authInst.verifyIdToken;
+  authInst.verifyIdToken = async (token) => {
+    if (token === 'valid-admin-token') {
+      return { email: 'admin@yogi.studio', uid: 'admin-uid-1' };
+    }
+    throw new Error('Invalid token');
+  };
+
+  const messagingInst = firebaseAdmin.messaging();
+  const origSendEach = messagingInst.sendEachForMulticast;
+  const fcmCalls = [];
+  messagingInst.sendEachForMulticast = async (msg) => {
+    fcmCalls.push(msg);
+    const responses = msg.tokens.map((tok) => {
+      if (tok === 'stale-admin-token') {
+        return { success: false, error: { code: 'messaging/registration-token-not-registered', message: 'Expired' } };
+      }
+      return { success: true, messageId: `msg-${tok}` };
+    });
+    return {
+      successCount: responses.filter((r) => r.success).length,
+      failureCount: responses.filter((r) => !r.success).length,
+      responses
+    };
+  };
+
+  try {
+    // --- 2. Register Admin Push Tokens (1 valid, 1 stale) ---
+    const regAdmin1 = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/admin/push/register',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({ deviceToken: 'valid-admin-token', platform: 'android' })
+    });
+    assert.equal(regAdmin1.statusCode, 200);
+    assert.equal(JSON.parse(regAdmin1.body).registered, true);
+
+    await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/admin/push/register',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({ deviceToken: 'stale-admin-token', platform: 'web' })
+    });
+
+    const validAdminHash = crypto.createHash('sha256').update('valid-admin-token').digest('hex');
+    const adminTokenItem = mockDb.store.get(`ADMIN_PUSH#DEVICES\u0000TOKEN#${validAdminHash}`);
+    assert.ok(adminTokenItem);
+    assert.ok(adminTokenItem.ttl > Math.floor(Date.now() / 1000) + 89 * 86400);
+
+    // --- 3. Track AI Event Funnel Metrics (scan & download) ---
+    const scanRes = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/ai-events/WED26/track',
+      headers: {},
+      body: JSON.stringify({ action: 'scan' })
+    });
+    assert.equal(scanRes.statusCode, 200);
+    assert.equal(JSON.parse(scanRes.body).stats.scansCount, 1);
+
+    await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/ai-events/WED26/track',
+      headers: {},
+      body: JSON.stringify({ action: 'download' })
+    });
+    const badTrack = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/ai-events/WED26/track',
+      headers: {},
+      body: JSON.stringify({ action: 'invalid' })
+    });
+    assert.equal(badTrack.statusCode, 400);
+
+    // --- 4. Submit AI Guest Cold Lead (no shootInterest/eventDate -> no admin push) ---
+    const coldLeadRes = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/leads',
+      headers: {},
+      body: JSON.stringify({
+        name: 'Karthik Raja',
+        phone: '+91 98401 23456',
+        eventId: 'WED26',
+        marketingOptIn: true,
+        platform: 'web'
+      })
+    });
+    assert.equal(coldLeadRes.statusCode, 200);
+    const coldLeadBody = JSON.parse(coldLeadRes.body);
+    assert.equal(coldLeadBody.hotLead, false);
+    assert.deepEqual(coldLeadBody.lead.aiEventIds, ['WED26']);
+    assert.equal(fcmCalls.length, 0);
+
+    // --- 5. Same lead returns on another event + becomes Hot Lead ---
+    await new Promise((r) => setTimeout(r, 5));
+    const hotLeadRes = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/leads',
+      headers: {},
+      body: JSON.stringify({
+        name: 'Karthik Raja',
+        phone: '+91 98401 23456',
+        eventId: 'REC26',
+        shootInterest: 'Wedding Candid',
+        eventDate: '2027-02-14',
+        city: 'Chennai'
+      })
+    });
+    assert.equal(hotLeadRes.statusCode, 200);
+    const hotLeadBody = JSON.parse(hotLeadRes.body);
+    assert.equal(hotLeadBody.hotLead, true);
+    assert.deepEqual(hotLeadBody.lead.aiEventIds, ['WED26', 'REC26']);
+    assert.ok(hotLeadBody.notificationId);
+    assert.equal(fcmCalls.length, 1);
+    assert.equal(hotLeadBody.push.sentCount, 1);
+    assert.equal(hotLeadBody.push.cleanedCount, 1); // stale-admin-token cleaned
+
+    // --- 6. Submit Website Enquiry ---
+    await new Promise((r) => setTimeout(r, 5));
+    const badEnquiry = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/enquiries',
+      headers: {},
+      body: JSON.stringify({ name: 'Test User', phone: '9840123457', eventType: 'Wedding', eventMonth: 'March 2027' })
+    });
+    assert.equal(badEnquiry.statusCode, 400);
+
+    const enquiryRes = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/public/enquiries',
+      headers: {},
+      body: JSON.stringify({
+        name: 'Divya Bharathi',
+        phone: '9840234567',
+        eventType: 'Maternity Shoot',
+        eventMonth: 'April 2027',
+        city: 'Madurai',
+        notes: 'Outdoor sunrise session'
+      })
+    });
+    assert.equal(enquiryRes.statusCode, 200);
+    const enquiryBody = JSON.parse(enquiryRes.body);
+    assert.equal(enquiryBody.lead.source, 'website_enquiry');
+    assert.equal(fcmCalls.length, 2);
+
+    // --- 7. List Leads with filters (newest-first) ---
+    const listAll = await apiHandler.handler({
+      httpMethod: 'GET',
+      path: '/api/v1/admin/leads',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      queryStringParameters: {}
+    });
+    assert.equal(listAll.statusCode, 200);
+    const listAllBody = JSON.parse(listAll.body);
+    assert.equal(listAllBody.leads.length, 2);
+    assert.equal(listAllBody.leads[0].phone, '9840234567'); // newest first
+
+    const listByEvent = await apiHandler.handler({
+      httpMethod: 'GET',
+      path: '/api/v1/admin/leads',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      queryStringParameters: { eventId: 'WED26', hotOnly: 'true' }
+    });
+    assert.equal(JSON.parse(listByEvent.body).leads.length, 1);
+
+    // --- 8. Update & Delete Lead ---
+    const patchRes = await apiHandler.handler({
+      httpMethod: 'PATCH',
+      path: '/api/v1/admin/leads/9840234567',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({ status: 'quoted', notes: 'Sent package PDF' })
+    });
+    assert.equal(patchRes.statusCode, 200);
+    assert.equal(JSON.parse(patchRes.body).lead.status, 'quoted');
+
+    const badPatch = await apiHandler.handler({
+      httpMethod: 'PATCH',
+      path: '/api/v1/admin/leads/9840234567',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({ status: 'invalid_status' })
+    });
+    assert.equal(badPatch.statusCode, 400);
+
+    const delRes = await apiHandler.handler({
+      httpMethod: 'DELETE',
+      path: '/api/v1/admin/leads/9840234567',
+      headers: { authorization: 'Bearer valid-admin-token' }
+    });
+    assert.equal(delRes.statusCode, 200);
+    assert.equal(JSON.parse(delRes.body).deleted, true);
+
+    const delMissing = await apiHandler.handler({
+      httpMethod: 'DELETE',
+      path: '/api/v1/admin/leads/9840234567',
+      headers: { authorization: 'Bearer valid-admin-token' }
+    });
+    assert.equal(delMissing.statusCode, 404);
+
+    // --- 9. Get AI Event Stats & Unregister Admin Push ---
+    const statsRes = await apiHandler.handler({
+      httpMethod: 'GET',
+      path: '/api/v1/admin/ai-events/stats',
+      headers: { authorization: 'Bearer valid-admin-token' }
+    });
+    assert.equal(statsRes.statusCode, 200);
+    const { statsByEvent } = JSON.parse(statsRes.body);
+    assert.equal(statsByEvent.WED26.scansCount, 1);
+    assert.equal(statsByEvent.WED26.downloadsCount, 1);
+    assert.equal(statsByEvent.WED26.leadsCount, 1);
+    assert.equal(statsByEvent.REC26.leadsCount, 1);
+
+    const unregAdmin = await apiHandler.handler({
+      httpMethod: 'POST',
+      path: '/api/v1/admin/push/unregister',
+      headers: { authorization: 'Bearer valid-admin-token' },
+      body: JSON.stringify({ deviceToken: 'valid-admin-token' })
+    });
+    assert.equal(unregAdmin.statusCode, 200);
+    assert.equal(mockDb.store.has(`ADMIN_PUSH#DEVICES\u0000TOKEN#${validAdminHash}`), false);
   } finally {
     dbModule.docClient.send = origSend;
     authInst.verifyIdToken = origVerifyIdToken;

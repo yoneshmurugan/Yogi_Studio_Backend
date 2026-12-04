@@ -5,6 +5,7 @@ const adminRoutes = require('../routes/admin');
 const customerRoutes = require('../routes/customer');
 const portfolioRoutes = require('../routes/portfolio');
 const aiEventsRoutes = require('../routes/aiEvents');
+const leadsRoutes = require('../routes/leads');
 
 function safeDecode(value) {
   try {
@@ -190,9 +191,30 @@ exports.handler = async (event) => {
       if (path === "/api/v1/admin/push/test" && httpMethod === "POST") {
         return await aiEventsRoutes.sendTestPush(parsedBody, sendResponse);
       }
+      if (path === "/api/v1/admin/push/register" && httpMethod === "POST") {
+        return await leadsRoutes.registerAdminPush(parsedBody, sendResponse);
+      }
+      if (path === "/api/v1/admin/push/unregister" && httpMethod === "POST") {
+        return await leadsRoutes.unregisterAdminPush(parsedBody, sendResponse);
+      }
+      if (path === "/api/v1/admin/ai-events/stats" && httpMethod === "GET") {
+        return await leadsRoutes.getAiEventStats(sendResponse);
+      }
       const aiNotifyMatch = path.match(/^\/api\/v1\/admin\/ai-events\/([^\/]+)\/notify$/);
       if (aiNotifyMatch && httpMethod === "POST") {
         return await aiEventsRoutes.notifyAiEventGuests(safeDecode(aiNotifyMatch[1]), sendResponse);
+      }
+
+      // Leads Management
+      if (path === "/api/v1/admin/leads" && httpMethod === "GET") {
+        return await leadsRoutes.listLeads(queryStringParameters, sendResponse);
+      }
+      const leadMatch = path.match(/^\/api\/v1\/admin\/leads\/([^\/]+)$/);
+      if (leadMatch && httpMethod === "PATCH") {
+        return await leadsRoutes.updateLead(safeDecode(leadMatch[1]), parsedBody, sendResponse);
+      }
+      if (leadMatch && httpMethod === "DELETE") {
+        return await leadsRoutes.deleteLead(safeDecode(leadMatch[1]), sendResponse);
       }
 
       // Portfolio Management
@@ -232,6 +254,19 @@ exports.handler = async (event) => {
 
       if (path === "/api/v1/public/deferred-link/claim" && httpMethod === "POST") {
         return await aiEventsRoutes.claimDeferredLink(parsedBody, headers, requestContext, sendResponse);
+      }
+
+      if (path === "/api/v1/public/leads" && httpMethod === "POST") {
+        return await leadsRoutes.submitAiLead(parsedBody, sendResponse);
+      }
+
+      if (path === "/api/v1/public/enquiries" && httpMethod === "POST") {
+        return await leadsRoutes.submitEnquiry(parsedBody, sendResponse);
+      }
+
+      const aiTrackMatch = path.match(/^\/api\/v1\/public\/ai-events\/([^\/]+)\/track$/);
+      if (aiTrackMatch && httpMethod === "POST") {
+        return await leadsRoutes.trackAiEventMetric(safeDecode(aiTrackMatch[1]), parsedBody, sendResponse);
       }
     }
 
