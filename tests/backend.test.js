@@ -1233,12 +1233,14 @@ test('Phase 3: lead validators, capture, website enquiry, event funnel stats & a
   // --- 1. Validator unit checks ---
   assert.equal(leadsRoutes.validateLeadName('Priya Sharma').valid, true);
   assert.equal(leadsRoutes.validateLeadName('A. K').valid, true);
+  assert.equal(leadsRoutes.validateLeadName('யோனேஷ்').valid, true);
+  assert.equal(leadsRoutes.validateLeadName('Artest').valid, true);
   assert.equal(leadsRoutes.validateLeadName('A').valid, false);
   assert.equal(leadsRoutes.validateLeadName('A'.repeat(61)).valid, false);
   assert.equal(leadsRoutes.validateLeadName('Rahul123').valid, false);
   assert.equal(leadsRoutes.validateLeadName('A.').valid, false); // < 2 letters
   assert.equal(leadsRoutes.validateLeadName('Raaahul').valid, false); // 3+ repeated chars
-  for (const dummy of ['test', 'Test User', 'asdf', 'qwerty', 'demo', 'guest', 'user', 'null', 'none']) {
+  for (const dummy of ['test', 'Test User', 'Yonesh Test', 'asdf', 'qwerty', 'demo', 'guest', 'user', 'null', 'none']) {
     assert.equal(leadsRoutes.validateLeadName(dummy).valid, false, `Expected dummy name "${dummy}" to fail`);
   }
 

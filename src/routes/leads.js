@@ -17,7 +17,24 @@ const FCM_MULTICAST_LIMIT = 500;
 const VALID_LEAD_SOURCES = new Set(["ai_guest", "website_enquiry", "portal_referral"]);
 const VALID_LEAD_STATUSES = new Set(["new", "contacted", "quoted", "booked", "archived"]);
 const VALID_TRACK_ACTIONS = new Set(["scan", "download"]);
-const DUMMY_NAME_TOKENS = ["test", "asdf", "qwer", "demo", "guest", "user", "null", "none"];
+const DUMMY_NAME_TOKENS = [
+  "test",
+  "testing",
+  "asdf",
+  "qwer",
+  "qwerty",
+  "demo",
+  "guest",
+  "user",
+  "null",
+  "none",
+  "na",
+  "n/a",
+  "xyz",
+  "abc",
+  "sample",
+  "admin"
+];
 const INVALID_TOKEN_CODES = new Set([
   "messaging/registration-token-not-registered",
   "messaging/invalid-registration-token"
@@ -45,7 +62,7 @@ function validateLeadName(name) {
     return { valid: false, error: "Name cannot contain numbers." };
   }
 
-  const letterCount = (trimmed.match(/[a-zA-Z]/g) || []).length;
+  const letterCount = (trimmed.match(/[a-zA-Z\u0B80-\u0BFF]/g) || []).length;
   if (letterCount < 2) {
     return { valid: false, error: "Name must contain at least 2 letters." };
   }
@@ -55,10 +72,10 @@ function validateLeadName(name) {
   }
 
   const lower = trimmed.toLowerCase();
-  const words = lower.split(/[^a-z]+/).filter(Boolean);
-  const hasDummyToken = DUMMY_NAME_TOKENS.some(
-    (token) => words.includes(token) || lower.includes(token)
-  );
+  const words = lower.split(/[^a-z\u0B80-\u0BFF]+/).filter(Boolean);
+  const hasDummyToken =
+    DUMMY_NAME_TOKENS.includes(lower) ||
+    DUMMY_NAME_TOKENS.some((token) => words.includes(token));
   if (hasDummyToken) {
     return { valid: false, error: "Please enter your real name." };
   }
@@ -398,11 +415,13 @@ exports.submitAiLead = async (body, sendResponse) => {
   const payload = body || {};
   const nameCheck = validateLeadName(payload.name);
   if (!nameCheck.valid) {
+    console.warn("submitAiLead rejected name:", nameCheck.error);
     return sendResponse(400, { error: nameCheck.error });
   }
 
   const phoneCheck = validateWhatsAppPhone(payload.phone);
   if (!phoneCheck.valid) {
+    console.warn("submitAiLead rejected phone:", phoneCheck.error);
     return sendResponse(400, { error: phoneCheck.error });
   }
 
